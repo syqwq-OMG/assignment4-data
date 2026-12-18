@@ -6,11 +6,15 @@ from typing import Any
 
 
 def run_extract_text_from_html_bytes(html_bytes: bytes) -> str | None:
-    raise NotImplementedError
+    from cs336_data.extract import extract_text_from_html_bytes
+
+    return extract_text_from_html_bytes(html_bytes)
 
 
 def run_identify_language(text: str) -> tuple[Any, float]:
-    raise NotImplementedError
+    from cs336_data.langid import identify_language
+
+    return identify_language(text)
 
 
 def run_mask_emails(text: str) -> tuple[str, int]:
