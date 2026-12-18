@@ -48,11 +48,15 @@ def run_classify_toxic_speech(text: str) -> tuple[Any, float]:
 
 
 def run_classify_quality(text: str) -> tuple[Any, float]:
-    raise NotImplementedError
+    from cs336_data.quality import classify_quality
+
+    return classify_quality(text)
 
 
 def run_gopher_quality_filter(text: str) -> bool:
-    raise NotImplementedError
+    from cs336_data.quality import gopher_quality_filter
+
+    return gopher_quality_filter(text)
 
 
 def run_exact_line_deduplication(
