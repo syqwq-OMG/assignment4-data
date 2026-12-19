@@ -26,6 +26,7 @@ from fastwarc.warc import ArchiveIterator, WarcRecordType
 from tldextract import TLDExtract
 from tqdm import tqdm
 
+from cs336_data.common import detect_effective_cpus
 from cs336_data.harmful import classify_nsfw, classify_toxic_speech
 from cs336_data.langid import identify_language
 from cs336_data.quality import clean_c4_lines, extended_quality_filter
@@ -73,47 +74,20 @@ def _get_tld_extractor() -> TLDExtract:
     return _TLD_EXTRACT
 
 
-def detect_effective_cpus() -> int:
-    """Detect effective CPU count respecting Linux cgroup v1/v2 quotas."""
-    try:
-        avail = len(os.sched_getaffinity(0))
-    except AttributeError:
-        avail = os.cpu_count() or 1
-
-    # cgroup v1
-    try:
-        quota = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text().strip())
-        period = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text().strip())
-        if quota > 0 and period > 0:
-            avail = min(avail, max(1, math.ceil(quota / period)))
-    except OSError:
-        pass
-
-    # cgroup v2
-    try:
-        parts = Path("/sys/fs/cgroup/cpu.max").read_text().strip().split()
-        if len(parts) == 2 and parts[0] != "max":
-            quota, period = int(parts[0]), int(parts[1])
-            if quota > 0 and period > 0:
-                avail = min(avail, max(1, math.ceil(quota / period)))
-    except OSError:
-        pass
-
-    return max(1, avail)
-
-
 @dataclass
 class FilterConfig:
     min_chars: int = 250
     max_chars: int = 500_000
     max_non_ascii_ratio: float = 0.15
     en_threshold: float = 0.80
+    lid_max_chars: int = 1200
     strict_c4_lines: bool = False
     max_words: int = 50_000
     min_sentences: int = 3
     skip_harmful: bool = False
     nsfw_threshold: float = 0.80
     toxic_threshold: float = 0.80
+    harmful_max_chars: int = 2500
     lid_model_path: str | None = None
     nsfw_model_path: str | None = None
     toxic_model_path: str | None = None
@@ -210,7 +184,7 @@ def process_single_wet_file(
 
             # Stage 2: Language identification
             lang, lang_score = identify_language(
-                text, model_path=lid_model, max_chars=2500
+                text, model_path=lid_model, max_chars=config.lid_max_chars
             )
             if lang != "en" or lang_score < en_threshold:
                 stats["drop_non_english"] += 1
@@ -232,14 +206,14 @@ def process_single_wet_file(
             # Stage 5: Harmful content filtering (NSFW + Toxic speech)
             if not skip_harmful:
                 nsfw_label, nsfw_score = classify_nsfw(
-                    cleaned, model_path=nsfw_model, max_chars=4000
+                    cleaned, model_path=nsfw_model, max_chars=config.harmful_max_chars
                 )
                 if nsfw_label == "nsfw" and nsfw_score >= nsfw_threshold:
                     stats["drop_nsfw"] += 1
                     continue
 
                 toxic_label, toxic_score = classify_toxic_speech(
-                    cleaned, model_path=toxic_model, max_chars=4000
+                    cleaned, model_path=toxic_model, max_chars=config.harmful_max_chars
                 )
                 if toxic_label == "toxic" and toxic_score >= toxic_threshold:
                     stats["drop_toxic"] += 1

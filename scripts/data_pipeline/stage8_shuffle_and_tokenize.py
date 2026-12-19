@@ -15,7 +15,7 @@ import numpy as np
 import tiktoken
 from tqdm import tqdm
 
-from scripts.data_pipeline.stage1_to_5_filter_wets import detect_effective_cpus
+from cs336_data.common import detect_effective_cpus
 
 try:
     from isal import igzip as _gz_mod
