@@ -19,7 +19,7 @@ from tqdm import tqdm
 
 from cs336_data.dedup import (
     _UnionFind,
-    _generate_hash_params,
+    _generate_multiply_shift_params,
     build_validation_ngram_hashes,
     compute_minhash_signature_from_tokens,
     is_contaminated,
@@ -46,7 +46,7 @@ def _compute_shard_signatures(
 ) -> tuple[Path, np.ndarray, np.ndarray, np.ndarray]:
     """Worker: compute uint32 MinHash signatures and lightweight metadata for one shard."""
     shard_path, minhash_ngrams, num_hashes, seed = args_tuple
-    hash_params = _generate_hash_params(num_hashes, seed=seed)
+    hash_params = _generate_multiply_shift_params(num_hashes, seed=seed)
     sigs: list[np.ndarray] = []
     q_scores: list[float] = []
     text_lens: list[int] = []
