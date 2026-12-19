@@ -15,16 +15,17 @@ if hasattr(fasttext.FastText, "eprint"):
     fasttext.FastText.eprint = lambda *args, **kwargs: None
 
 
-def resolve_classifier_path(
+@lru_cache(maxsize=32)
+def _resolve_classifier_path_cached(
     filename: str,
-    env_var: str | None = None,
-    explicit_path: str | Path | None = None,
+    env_val: str,
+    explicit_str: str,
 ) -> Path:
-    """Resolve a classifier .bin path across explicit, env, shared, and local locations."""
+    """Cached classifier path resolution to avoid repeated NFS stat/realpath calls."""
     candidates: list[Path] = []
-    if explicit_path is not None:
-        candidates.append(Path(explicit_path))
-    if env_var and (env_val := os.environ.get(env_var)):
+    if explicit_str:
+        candidates.append(Path(explicit_str))
+    if env_val:
         candidates.append(Path(env_val))
     candidates.extend(
         [
@@ -39,8 +40,19 @@ def resolve_classifier_path(
     searched = ", ".join(str(p) for p in candidates)
     raise FileNotFoundError(
         f"Could not locate classifier '{filename}'. Searched: {searched}. "
-        f"Download it via `uv run scripts/download_data.py --offline-only` or set {env_var}."
+        f"Download it via `uv run scripts/download_data.py --offline-only` or set env var."
     )
+
+
+def resolve_classifier_path(
+    filename: str,
+    env_var: str | None = None,
+    explicit_path: str | Path | None = None,
+) -> Path:
+    """Resolve a classifier .bin path across explicit, env, shared, and local locations."""
+    env_val = os.environ.get(env_var, "") if env_var else ""
+    explicit_str = str(explicit_path) if explicit_path is not None else ""
+    return _resolve_classifier_path_cached(filename, env_val, explicit_str)
 
 
 @lru_cache(maxsize=4)

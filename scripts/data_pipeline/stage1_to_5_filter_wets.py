@@ -14,7 +14,9 @@ import argparse
 import concurrent.futures
 import gzip
 import json
+import math
 import os
+import re
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass
@@ -28,7 +30,12 @@ from cs336_data.harmful import classify_nsfw, classify_toxic_speech
 from cs336_data.langid import identify_language
 from cs336_data.quality import clean_c4_lines, extended_quality_filter
 
-# Blocked URL path/domain substrings (adult, gambling, login/cart boilerplate)
+try:
+    from isal import igzip as _gz_mod
+except ImportError:
+    _gz_mod = gzip
+
+# Blocked URL path/domain substrings (compiled single C regex)
 _BLOCKED_URL_SUBSTRINGS = (
     "/wp-login",
     "/wp-admin",
@@ -51,6 +58,9 @@ _BLOCKED_URL_SUBSTRINGS = (
     "camgirl",
     "hentai",
 )
+_BLOCKED_URL_RE = re.compile(
+    "|".join(re.escape(tok) for tok in _BLOCKED_URL_SUBSTRINGS), re.IGNORECASE
+)
 
 # Worker-local TLD extractor (avoids network fetches during extraction)
 _TLD_EXTRACT: TLDExtract | None = None
@@ -61,6 +71,35 @@ def _get_tld_extractor() -> TLDExtract:
     if _TLD_EXTRACT is None:
         _TLD_EXTRACT = TLDExtract(suffix_list_urls=())
     return _TLD_EXTRACT
+
+
+def detect_effective_cpus() -> int:
+    """Detect effective CPU count respecting Linux cgroup v1/v2 quotas."""
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except AttributeError:
+        avail = os.cpu_count() or 1
+
+    # cgroup v1
+    try:
+        quota = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text().strip())
+        period = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text().strip())
+        if quota > 0 and period > 0:
+            avail = min(avail, max(1, math.ceil(quota / period)))
+    except OSError:
+        pass
+
+    # cgroup v2
+    try:
+        parts = Path("/sys/fs/cgroup/cpu.max").read_text().strip().split()
+        if len(parts) == 2 and parts[0] != "max":
+            quota, period = int(parts[0]), int(parts[1])
+            if quota > 0 and period > 0:
+                avail = min(avail, max(1, math.ceil(quota / period)))
+    except OSError:
+        pass
+
+    return max(1, avail)
 
 
 @dataclass
@@ -81,10 +120,7 @@ class FilterConfig:
 
 
 def _is_blocked_url(url: str) -> bool:
-    if not url:
-        return False
-    lower = url.lower()
-    return any(tok in lower for tok in _BLOCKED_URL_SUBSTRINGS)
+    return bool(url and _BLOCKED_URL_RE.search(url))
 
 
 def _extract_domain(url: str) -> str:
@@ -95,89 +131,117 @@ def _extract_domain(url: str) -> str:
 
 
 def _non_ascii_ratio(text: str) -> float:
-    if not text:
-        return 1.0
     sample = text[:4000]
-    non_ascii = sum(1 for ch in sample if ord(ch) > 127)
-    return non_ascii / len(sample)
+    if not sample:
+        return 1.0
+    if sample.isascii():
+        return 0.0
+    return (len(sample) - len(sample.encode("ascii", "ignore"))) / len(sample)
 
 
 def process_single_wet_file(
     wet_path: Path,
     output_path: Path,
     config: FilterConfig,
+    *,
+    resume: bool = True,
 ) -> dict[str, int]:
     """Filter one .warc.wet.gz file through Stages 1-5 and write kept docs to .jsonl.gz."""
+    stats_sidecar = output_path.with_suffix(".stats.json")
+    if resume and output_path.exists() and stats_sidecar.exists():
+        try:
+            return json.loads(stats_sidecar.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+
     stats: Counter[str] = Counter()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
 
+    min_chars = config.min_chars
+    max_chars = config.max_chars
+    max_raw_bytes = max_chars * 4
+    max_non_ascii = config.max_non_ascii_ratio
+    en_threshold = config.en_threshold
+    strict_c4 = config.strict_c4_lines
+    max_words = config.max_words
+    min_sentences = config.min_sentences
+    skip_harmful = config.skip_harmful
+    nsfw_threshold = config.nsfw_threshold
+    toxic_threshold = config.toxic_threshold
+    lid_model = config.lid_model_path
+    nsfw_model = config.nsfw_model_path
+    toxic_model = config.toxic_model_path
+
     with (
         open(wet_path, "rb") as raw_in,
-        gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=3) as out_f,
+        _gz_mod.open(tmp_path, "wt", encoding="utf-8", compresslevel=2) as out_f,
     ):
         for rec in ArchiveIterator(raw_in, record_types=WarcRecordType.conversion):
             stats["total_records"] += 1
             url = rec.headers.get("WARC-Target-URI", "")
 
             # Stage 1a: URL pre-filter
-            if _is_blocked_url(url):
+            if url and _BLOCKED_URL_RE.search(url):
                 stats["drop_url_blocklist"] += 1
                 continue
 
             raw_bytes = rec.reader.read()
             raw_len = len(raw_bytes)
-            if raw_len < config.min_chars or raw_len > config.max_chars * 4:
+            if raw_len < min_chars or raw_len > max_raw_bytes:
                 stats["drop_length_bounds"] += 1
                 continue
 
             text = raw_bytes.decode("utf-8", errors="replace")
-            if len(text) < config.min_chars or len(text) > config.max_chars:
+            text_len = len(text)
+            if text_len < min_chars or text_len > max_chars:
                 stats["drop_length_bounds"] += 1
                 continue
 
-            if "\ufffd" in text[:4000] and text[:4000].count("\ufffd") > 5:
+            head = text[:4000]
+            if "\ufffd" in head and head.count("\ufffd") > 5:
                 stats["drop_encoding_noise"] += 1
                 continue
 
-            if _non_ascii_ratio(text) > config.max_non_ascii_ratio:
-                stats["drop_non_ascii"] += 1
-                continue
+            if not head.isascii():
+                if ((len(head) - len(head.encode("ascii", "ignore"))) / len(head)) > max_non_ascii:
+                    stats["drop_non_ascii"] += 1
+                    continue
 
             # Stage 2: Language identification
             lang, lang_score = identify_language(
-                text, model_path=config.lid_model_path, max_chars=2500
+                text, model_path=lid_model, max_chars=2500
             )
-            if lang != "en" or lang_score < config.en_threshold:
+            if lang != "en" or lang_score < en_threshold:
                 stats["drop_non_english"] += 1
                 continue
 
             # Stage 3: C4-aligned line-level boilerplate stripping
-            cleaned = clean_c4_lines(text, strict_terminal_punct=config.strict_c4_lines)
-            if len(cleaned) < config.min_chars:
+            cleaned = clean_c4_lines(text, strict_terminal_punct=strict_c4)
+            if len(cleaned) < min_chars:
                 stats["drop_c4_line_clean"] += 1
                 continue
 
             # Stage 4: Extended Gopher + C4 + FineWeb heuristic quality filters
             if not extended_quality_filter(
-                cleaned, max_words=config.max_words, min_sentences=config.min_sentences
+                cleaned, max_words=max_words, min_sentences=min_sentences
             ):
                 stats["drop_quality_heuristics"] += 1
                 continue
 
             # Stage 5: Harmful content filtering (NSFW + Toxic speech)
-            if not config.skip_harmful:
+            if not skip_harmful:
                 nsfw_label, nsfw_score = classify_nsfw(
-                    cleaned, model_path=config.nsfw_model_path, max_chars=4000
+                    cleaned, model_path=nsfw_model, max_chars=4000
                 )
-                if nsfw_label == "nsfw" and nsfw_score >= config.nsfw_threshold:
+                if nsfw_label == "nsfw" and nsfw_score >= nsfw_threshold:
                     stats["drop_nsfw"] += 1
                     continue
 
                 toxic_label, toxic_score = classify_toxic_speech(
-                    cleaned, model_path=config.toxic_model_path, max_chars=4000
+                    cleaned, model_path=toxic_model, max_chars=4000
                 )
-                if toxic_label == "toxic" and toxic_score >= config.toxic_threshold:
+                if toxic_label == "toxic" and toxic_score >= toxic_threshold:
                     stats["drop_toxic"] += 1
                     continue
 
@@ -193,12 +257,14 @@ def process_single_wet_file(
             stats["kept_chars"] += len(cleaned)
 
     tmp_path.replace(output_path)
-    return dict(stats)
+    stats_dict = dict(stats)
+    stats_sidecar.write_text(json.dumps(stats_dict), encoding="utf-8")
+    return stats_dict
 
 
-def _worker_entry(args_tuple: tuple[Path, Path, FilterConfig]) -> dict[str, int]:
-    wet_path, output_path, config = args_tuple
-    return process_single_wet_file(wet_path, output_path, config)
+def _worker_entry(args_tuple: tuple[Path, Path, FilterConfig, bool]) -> dict[str, int]:
+    wet_path, output_path, config, resume = args_tuple
+    return process_single_wet_file(wet_path, output_path, config, resume=resume)
 
 
 def run_filter_pipeline(
@@ -207,6 +273,7 @@ def run_filter_pipeline(
     config: FilterConfig,
     max_files: int | None = None,
     num_workers: int | None = None,
+    resume: bool = True,
 ) -> dict:
     wet_files = sorted(input_dir.glob("*.warc.wet.gz"))
     if not wet_files:
@@ -217,10 +284,15 @@ def run_filter_pipeline(
         raise FileNotFoundError(f"No .warc.wet.gz or .wet.gz files found in {input_dir}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    workers = num_workers or max(1, min(len(os.sched_getaffinity(0)), len(wet_files)))
+    workers = num_workers or max(1, min(detect_effective_cpus(), len(wet_files)))
 
     jobs = [
-        (wet_path, output_dir / f"{wet_path.stem.replace('.warc.wet', '')}.jsonl.gz", config)
+        (
+            wet_path,
+            output_dir / f"{wet_path.stem.replace('.warc.wet', '')}.jsonl.gz",
+            config,
+            resume,
+        )
         for wet_path in wet_files
     ]
 
@@ -268,6 +340,7 @@ def main() -> None:
     parser.add_argument("--nsfw-threshold", type=float, default=0.80)
     parser.add_argument("--toxic-threshold", type=float, default=0.80)
     parser.add_argument("--skip-harmful", action="store_true")
+    parser.add_argument("--no-resume", action="store_true", help="Reprocess even if output shard exists.")
     parser.add_argument("--lid-model", type=str, default=None)
     parser.add_argument("--nsfw-model", type=str, default=None)
     parser.add_argument("--toxic-model", type=str, default=None)
@@ -289,6 +362,7 @@ def main() -> None:
         config=cfg,
         max_files=args.max_files,
         num_workers=args.num_workers,
+        resume=not args.no_resume,
     )
     print(json.dumps(report, indent=2))
 

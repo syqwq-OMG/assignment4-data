@@ -15,6 +15,13 @@ import numpy as np
 import tiktoken
 from tqdm import tqdm
 
+from scripts.data_pipeline.stage1_to_5_filter_wets import detect_effective_cpus
+
+try:
+    from isal import igzip as _gz_mod
+except ImportError:
+    _gz_mod = gzip
+
 EOS_TOKEN_ID = 50256
 _ENCODER: tiktoken.Encoding | None = None
 
@@ -51,7 +58,7 @@ def shuffle_and_tokenize(
 
     texts: list[str] = []
     for shard in tqdm(shards, desc="Loading selected shards"):
-        with gzip.open(shard, "rt", encoding="utf-8") as f:
+        with _gz_mod.open(shard, "rt", encoding="utf-8") as f:
             for line in f:
                 text = json.loads(line).get("text", "")
                 if text:
@@ -61,7 +68,7 @@ def shuffle_and_tokenize(
     rng.shuffle(texts)
 
     chunks = [texts[i : i + chunk_size] for i in range(0, len(texts), chunk_size)]
-    workers = num_workers or max(1, min(len(os.sched_getaffinity(0)), max(1, len(chunks))))
+    workers = num_workers or max(1, min(detect_effective_cpus(), max(1, len(chunks))))
 
     output_bin.parent.mkdir(parents=True, exist_ok=True)
     tmp_bin = output_bin.with_suffix(output_bin.suffix + ".tmp")

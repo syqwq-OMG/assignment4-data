@@ -15,8 +15,56 @@ import numpy as np
 _PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
 _WHITESPACE_RE = re.compile(r"\s+")
 
-# Large Mersenne prime (2^61 - 1) for fast universal hashing
-_MERSENNE_PRIME = (1 << 61) - 1
+# Fast ASCII translation table matching normalize_text(): lowercase A-Z, keep [a-z0-9_\s], space everything else
+_ASCII_NORM_TABLE = str.maketrans(
+    {
+        i: (
+            chr(i).lower()
+            if (chr(i).isalnum() or chr(i) == "_" or chr(i).isspace())
+            else " "
+        )
+        for i in range(128)
+    }
+)
+
+# Odd 64-bit golden-ratio multiplier for vectorized polynomial rolling n-gram hashing
+_ROLLING_MULT = np.uint64(0x9E3779B97F4A7C15)
+_WORD_HASH_CACHE: dict[str, int] = {}
+_WORD_HASH_CACHE_MAX = 250_000
+
+
+def _word_hash64(word: str) -> int:
+    h = _WORD_HASH_CACHE.get(word)
+    if h is None:
+        h = mmh3.hash64(word, signed=False)[0]
+        if len(_WORD_HASH_CACHE) < _WORD_HASH_CACHE_MAX:
+            _WORD_HASH_CACHE[word] = h
+    return h
+
+
+def rolling_ngram_hashes_uint64(tokens: list[str], n: int) -> np.ndarray:
+    """Compute deterministic 64-bit polynomial hashes for all word n-grams in vectorized C."""
+    num_tokens = len(tokens)
+    if num_tokens == 0:
+        return np.empty(0, dtype=np.uint64)
+
+    cache = _WORD_HASH_CACHE
+    cache_get = cache.get
+    word_hashes = np.fromiter(
+        (
+            h if (h := cache_get(tok)) is not None else _word_hash64(tok)
+            for tok in tokens
+        ),
+        dtype=np.uint64,
+        count=num_tokens,
+    )
+    eff_n = min(n, num_tokens)
+    m = num_tokens - eff_n + 1
+    with np.errstate(over="ignore"):
+        h = word_hashes[:m].copy()
+        for j in range(1, eff_n):
+            h = h * _ROLLING_MULT + word_hashes[j : j + m]
+    return h
 
 
 def normalize_text(text: str) -> str:
@@ -25,6 +73,8 @@ def normalize_text(text: str) -> str:
     Applies NFD Unicode normalization, removes accents (combining marks),
     lowercases, removes punctuation, and collapses whitespace.
     """
+    if text.isascii():
+        return " ".join(text.translate(_ASCII_NORM_TABLE).split())
     text = unicodedata.normalize("NFD", text)
     text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
     text = text.lower()
@@ -207,12 +257,38 @@ def minhash_deduplication(
         dst.write_bytes(src.read_bytes())
 
 
+def compute_minhash_signature_from_tokens(
+    tokens: list[str],
+    n: int,
+    num_hashes: int,
+    hash_params: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Fast uint32 MinHash signature directly from normalized word tokens without building n-gram strings."""
+    if not tokens:
+        return np.full(num_hashes, np.iinfo(np.uint32).max, dtype=np.uint32)
+
+    a, b = hash_params if hash_params is not None else _generate_hash_params(num_hashes)
+    ng64 = rolling_ngram_hashes_uint64(tokens, n)
+    # Mix upper and lower 32 bits into unique 32-bit shingle hashes
+    base_hashes = np.unique(
+        (ng64 ^ (ng64 >> np.uint64(32))) & np.uint64(0xFFFFFFFF)
+    )
+    sig = np.full(num_hashes, np.iinfo(np.uint64).max, dtype=np.uint64)
+    prime = np.uint64((1 << 32) - 5)
+    chunk_size = 4096
+    for start in range(0, len(base_hashes), chunk_size):
+        chunk = base_hashes[start : start + chunk_size]
+        hashed = (a[:, None] * chunk[None, :] + b[:, None]) % prime
+        np.minimum(sig, hashed.min(axis=1), out=sig)
+    return sig.astype(np.uint32)
+
+
 def build_validation_ngram_hashes(
     valid_bin_path: str | Path,
     n: int = 13,
     eos_token_id: int = 50256,
 ) -> set[int]:
-    """Decode a GPT-2 uint16 validation .bin file and return 64-bit hashes of all n-grams."""
+    """Decode a GPT-2 uint16 validation .bin file and return 64-bit rolling hashes of all n-grams."""
     import tiktoken
 
     enc = tiktoken.get_encoding("gpt2")
@@ -224,26 +300,31 @@ def build_validation_ngram_hashes(
     for end in eos_positions:
         if end > start:
             doc_text = enc.decode(tokens[start:end].tolist())
-            for ng in extract_word_ngrams(doc_text, n):
-                ngram_hashes.add(mmh3.hash64(ng, signed=False)[0])
+            doc_words = normalize_text(doc_text).split()
+            if len(doc_words) >= n:
+                ngram_hashes.update(rolling_ngram_hashes_uint64(doc_words, n).tolist())
         start = int(end) + 1
     if start < len(tokens):
         doc_text = enc.decode(tokens[start:].tolist())
-        for ng in extract_word_ngrams(doc_text, n):
-            ngram_hashes.add(mmh3.hash64(ng, signed=False)[0])
+        doc_words = normalize_text(doc_text).split()
+        if len(doc_words) >= n:
+            ngram_hashes.update(rolling_ngram_hashes_uint64(doc_words, n).tolist())
 
     return ngram_hashes
 
 
-def is_contaminated(text: str, val_ngram_hashes: set[int], n: int = 13) -> bool:
+def is_contaminated(
+    text: str,
+    val_ngram_hashes: set[int],
+    n: int = 13,
+    *,
+    normalized_tokens: list[str] | None = None,
+) -> bool:
     """Return True if `text` shares at least one normalized n-gram with the validation set."""
     if not val_ngram_hashes:
         return False
-    tokens = normalize_text(text).split()
+    tokens = normalized_tokens if normalized_tokens is not None else normalize_text(text).split()
     if len(tokens) < n:
         return False
-    for i in range(len(tokens) - n + 1):
-        ng = " ".join(tokens[i : i + n])
-        if mmh3.hash64(ng, signed=False)[0] in val_ngram_hashes:
-            return True
-    return False
+    hashes = rolling_ngram_hashes_uint64(tokens, n)
+    return not val_ngram_hashes.isdisjoint(hashes.tolist())

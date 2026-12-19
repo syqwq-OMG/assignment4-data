@@ -19,12 +19,12 @@ if hasattr(fasttext.FastText, "eprint"):
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 _ALPHA_RE = re.compile(r"[A-Za-z]")
 _SENTENCE_END_RE = re.compile(r"[.!?][\"'”’)\]]*$")
-_MULTI_SPACE_RE = re.compile(r"[ \t]+")
+_INLINE_SENTENCE_RE = re.compile(r"[.!?](?:\s|$)")
 
 # Common English stop words (Gopher Appendix A)
 _ENGLISH_STOP_WORDS = frozenset({"the", "be", "to", "of", "and", "that", "have", "with"})
 
-# C4 / web boilerplate triggers (lowercased substring match on individual lines)
+# C4 / web boilerplate triggers (compiled single C regex for ~10x faster matching)
 _BOILERPLATE_SUBSTRINGS = (
     "javascript",
     "lorem ipsum",
@@ -44,9 +44,24 @@ _BOILERPLATE_SUBSTRINGS = (
     "forgot your password",
     "create an account",
 )
+_BOILERPLATE_RE = re.compile(
+    "|".join(re.escape(bp) for bp in _BOILERPLATE_SUBSTRINGS), re.IGNORECASE
+)
 
 # Bullet-point line prefixes (Gopher)
 _BULLET_PREFIXES = ("•", "●", "▪", "▫", "◦", "-", "*", "–", "—")
+
+
+def _count_alpha_words(words: list[str]) -> int:
+    """Count words containing at least one ASCII letter using C-speed fast-path."""
+    alpha_search = _ALPHA_RE.search
+    count = 0
+    for w in words:
+        if w.isascii() and w.isalpha():
+            count += 1
+        elif alpha_search(w):
+            count += 1
+    return count
 
 
 def gopher_quality_filter(text: str) -> bool:
@@ -66,7 +81,8 @@ def gopher_quality_filter(text: str) -> bool:
     if num_words < 50 or num_words > 100_000:
         return False
 
-    mean_word_len = sum(len(w) for w in words) / num_words
+    total_word_chars = sum(map(len, words))
+    mean_word_len = total_word_chars / num_words
     if mean_word_len < 3.0 or mean_word_len > 10.0:
         return False
 
@@ -76,8 +92,7 @@ def gopher_quality_filter(text: str) -> bool:
         if (ellipsis_lines / len(lines)) > 0.30:
             return False
 
-    alpha_words = sum(1 for w in words if _ALPHA_RE.search(w))
-    if (alpha_words / num_words) < 0.80:
+    if (_count_alpha_words(words) / num_words) < 0.80:
         return False
 
     return True
@@ -96,45 +111,58 @@ def clean_c4_lines(text: str, strict_terminal_punct: bool = False) -> str:
         return ""
 
     kept_lines: list[str] = []
+    bp_search = _BOILERPLATE_RE.search
+    sent_search = _SENTENCE_END_RE.search
+
     for raw_line in text.splitlines():
-        line = _MULTI_SPACE_RE.sub(" ", raw_line).strip()
-        if not line:
+        words = raw_line.split()
+        if not words:
             continue
 
-        # Drop embedded code/CSS/JSON lines
-        if "{" in line or "}" in line:
-            continue
-
-        lower = line.lower()
-        if any(bp in lower for bp in _BOILERPLATE_SUBSTRINGS):
-            continue
-
-        words = line.split()
-        has_terminal = bool(_SENTENCE_END_RE.search(line))
+        num_words = len(words)
+        last_word = words[-1]
+        has_terminal = bool(sent_search(last_word))
         if strict_terminal_punct:
-            if not has_terminal or len(words) < 3:
+            if not has_terminal or num_words < 3:
                 continue
         else:
-            if not has_terminal and len(words) < 5:
+            if not has_terminal and num_words < 5:
                 continue
 
-        kept_lines.append(line)
+        if "{" in raw_line or "}" in raw_line:
+            continue
+
+        if bp_search(raw_line):
+            continue
+
+        kept_lines.append(" ".join(words))
 
     return "\n".join(kept_lines)
 
 
-def _top_ngram_char_fraction(words: list[str], n: int) -> float:
+def _top_ngram_char_fraction(words: list[str], n: int, total_chars: int | None = None) -> float:
     """Return fraction of characters covered by the single most frequent n-gram."""
-    if len(words) < n:
+    num_words = len(words)
+    if num_words < n:
         return 0.0
-    total_chars = sum(len(w) for w in words)
+    if total_chars is None:
+        total_chars = sum(map(len, words))
     if total_chars == 0:
         return 0.0
-    ngrams = [tuple(words[i : i + n]) for i in range(len(words) - n + 1)]
-    top_ng, top_count = Counter(ngrams).most_common(1)[0]
+
+    if n == 2:
+        counts = Counter(zip(words, words[1:]))
+    elif n == 3:
+        counts = Counter(zip(words, words[1:], words[2:]))
+    elif n == 4:
+        counts = Counter(zip(words, words[1:], words[2:], words[3:]))
+    else:
+        counts = Counter(tuple(words[i : i + n]) for i in range(num_words - n + 1))
+
+    top_ng, top_count = counts.most_common(1)[0]
     if top_count <= 1:
         return 0.0
-    top_chars = sum(len(w) for w in top_ng) * top_count
+    top_chars = sum(map(len, top_ng)) * top_count
     return top_chars / total_chars
 
 
@@ -143,28 +171,35 @@ def extended_quality_filter(
     max_words: int = 50_000,
     min_sentences: int = 3,
 ) -> bool:
-    """Extended Gopher + C4 + FineWeb quality filter for production pretraining data."""
-    if not gopher_quality_filter(text):
+    """Single-pass Extended Gopher + C4 + FineWeb quality filter for production pretraining data."""
+    if not text or not text.strip():
         return False
 
     words = _WORD_RE.findall(text)
     num_words = len(words)
-    if num_words > max_words:
+    if num_words < 50 or num_words > max_words or num_words > 100_000:
         return False
 
-    # Require at least 2 distinct English stop words
-    lower_words = [w.lower() for w in words]
-    stop_hits = sum(1 for sw in _ENGLISH_STOP_WORDS if sw in lower_words)
-    if stop_hits < 2:
+    # Mean word length in [3.0, 10.0] (Gopher)
+    total_word_chars = sum(map(len, words))
+    mean_word_len = total_word_chars / num_words
+    if mean_word_len < 3.0 or mean_word_len > 10.0:
         return False
 
-    # Symbol-to-word ratio for '#' and '...'
-    num_hashes = text.count("#")
-    num_ellipses = text.count("...")
-    if (num_hashes / num_words) > 0.10 or (num_ellipses / num_words) > 0.10:
+    # Symbol-to-word ratio for '#' and '...' (cheap C string count before scanning words)
+    if (text.count("#") / num_words) > 0.10 or (text.count("...") / num_words) > 0.10:
         return False
 
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    raw_lines = text.splitlines()
+    if not raw_lines:
+        return False
+
+    # Ellipsis line fraction <= 0.30 (Gopher)
+    ellipsis_lines = sum(1 for line in raw_lines if line.rstrip().endswith("..."))
+    if (ellipsis_lines / len(raw_lines)) > 0.30:
+        return False
+
+    lines = [stripped for line in raw_lines if (stripped := line.strip())]
     if not lines:
         return False
 
@@ -173,27 +208,35 @@ def extended_quality_filter(
     if (bullet_lines / len(lines)) > 0.90:
         return False
 
+    # Duplicate line fraction <= 0.30 (Gopher Appendix A)
+    if len(lines) >= 4:
+        if (1.0 - (len(set(lines)) / len(lines))) > 0.30:
+            return False
+
     # Minimum sentence count (C4 rule)
-    sentence_count = sum(1 for line in lines if _SENTENCE_END_RE.search(line))
+    sent_search = _SENTENCE_END_RE.search
+    sentence_count = sum(1 for line in lines if sent_search(line))
     if sentence_count < min_sentences:
-        # Also count inline sentence-ending punctuation for multi-sentence single lines
-        inline_sentences = len(re.findall(r"[.!?](?:\s|$)", text))
+        inline_sentences = len(_INLINE_SENTENCE_RE.findall(text))
         if max(sentence_count, inline_sentences) < min_sentences:
             return False
 
-    # Duplicate line fraction <= 0.30 (Gopher Appendix A)
-    if len(lines) >= 4:
-        unique_lines = len(set(lines))
-        dup_line_frac = 1.0 - (unique_lines / len(lines))
-        if dup_line_frac > 0.30:
-            return False
+    # Alpha word ratio >= 0.80 (Gopher)
+    if (_count_alpha_words(words) / num_words) < 0.80:
+        return False
+
+    # Lowercase words once for stop-word check and repetition n-gram filters
+    lower_words = [w.lower() for w in words]
+    word_set = set(lower_words)
+    if len(word_set & _ENGLISH_STOP_WORDS) < 2:
+        return False
 
     # Repetition n-gram filters (Gopher Appendix A)
-    if _top_ngram_char_fraction(lower_words, 2) > 0.20:
+    if _top_ngram_char_fraction(lower_words, 2, total_word_chars) > 0.20:
         return False
-    if _top_ngram_char_fraction(lower_words, 3) > 0.18:
+    if _top_ngram_char_fraction(lower_words, 3, total_word_chars) > 0.18:
         return False
-    if _top_ngram_char_fraction(lower_words, 4) > 0.16:
+    if _top_ngram_char_fraction(lower_words, 4, total_word_chars) > 0.16:
         return False
 
     return True
