@@ -12,6 +12,15 @@ from pathlib import Path
 import mmh3
 import numpy as np
 
+try:
+    from cs336_data import _cpp_accel as _cpp
+except ImportError:
+    _cpp = None
+
+
+def _use_cpp() -> bool:
+    return _cpp is not None and os.environ.get("CS336_DISABLE_CPP") != "1"
+
 _PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -296,6 +305,25 @@ def compute_minhash_signature_from_tokens(
     return sig
 
 
+def compute_minhash_signature_from_text(
+    text: str,
+    n: int,
+    num_hashes: int,
+    hash_params: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Fast uint32 MinHash signature directly from raw text (C++17 accelerated when available)."""
+    a, b = (
+        hash_params
+        if hash_params is not None
+        else _generate_multiply_shift_params(num_hashes)
+    )
+    if _use_cpp():
+        raw = _cpp.minhash_from_text(text, n, a, b)
+        return np.frombuffer(raw, dtype=np.uint32).copy()
+    tokens = normalize_text(text).split()
+    return compute_minhash_signature_from_tokens(tokens, n, num_hashes, hash_params=(a, b))
+
+
 def build_validation_ngram_hashes(
     valid_bin_path: str | Path,
     n: int = 13,
@@ -307,21 +335,32 @@ def build_validation_ngram_hashes(
     enc = tiktoken.get_encoding("gpt2")
     tokens = np.fromfile(valid_bin_path, dtype=np.uint16)
     eos_positions = np.flatnonzero(tokens == eos_token_id)
+    use_cpp = _use_cpp()
 
     ngram_hashes: set[int] = set()
     start = 0
     for end in eos_positions:
         if end > start:
             doc_text = enc.decode(tokens[start:end].tolist())
-            doc_words = normalize_text(doc_text).split()
-            if len(doc_words) >= n:
-                ngram_hashes.update(rolling_ngram_hashes_uint64(doc_words, n).tolist())
+            if use_cpp:
+                raw = _cpp.rolling_ngram_hashes_bytes(doc_text, n)
+                if len(raw) >= 8:
+                    ngram_hashes.update(np.frombuffer(raw, dtype=np.uint64).tolist())
+            else:
+                doc_words = normalize_text(doc_text).split()
+                if len(doc_words) >= n:
+                    ngram_hashes.update(rolling_ngram_hashes_uint64(doc_words, n).tolist())
         start = int(end) + 1
     if start < len(tokens):
         doc_text = enc.decode(tokens[start:].tolist())
-        doc_words = normalize_text(doc_text).split()
-        if len(doc_words) >= n:
-            ngram_hashes.update(rolling_ngram_hashes_uint64(doc_words, n).tolist())
+        if use_cpp:
+            raw = _cpp.rolling_ngram_hashes_bytes(doc_text, n)
+            if len(raw) >= 8:
+                ngram_hashes.update(np.frombuffer(raw, dtype=np.uint64).tolist())
+        else:
+            doc_words = normalize_text(doc_text).split()
+            if len(doc_words) >= n:
+                ngram_hashes.update(rolling_ngram_hashes_uint64(doc_words, n).tolist())
 
     return ngram_hashes
 
@@ -336,6 +375,11 @@ def is_contaminated(
     """Return True if `text` shares at least one normalized n-gram with the validation set."""
     if not val_ngram_hashes:
         return False
+    if normalized_tokens is None and _use_cpp():
+        raw = _cpp.rolling_ngram_hashes_bytes(text, n)
+        if not raw:
+            return False
+        return not val_ngram_hashes.isdisjoint(np.frombuffer(raw, dtype=np.uint64).tolist())
     tokens = normalized_tokens if normalized_tokens is not None else normalize_text(text).split()
     if len(tokens) < n:
         return False

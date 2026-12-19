@@ -21,6 +21,7 @@ from cs336_data.dedup import (
     _UnionFind,
     _generate_multiply_shift_params,
     build_validation_ngram_hashes,
+    compute_minhash_signature_from_text,
     compute_minhash_signature_from_tokens,
     is_contaminated,
     normalize_text,
@@ -75,10 +76,9 @@ def _compute_shard_signatures(
         for line in f:
             doc = json.loads(line)
             text = doc["text"]
-            tokens = normalize_text(text).split()
             sigs.append(
-                compute_minhash_signature_from_tokens(
-                    tokens, minhash_ngrams, num_hashes, hash_params=hash_params
+                compute_minhash_signature_from_text(
+                    text, minhash_ngrams, num_hashes, hash_params=hash_params
                 )
             )
             q_scores.append(float(doc.get("quality_score", 0.0)))

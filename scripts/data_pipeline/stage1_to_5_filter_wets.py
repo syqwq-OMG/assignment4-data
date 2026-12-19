@@ -27,9 +27,14 @@ from tldextract import TLDExtract
 from tqdm import tqdm
 
 from cs336_data.common import detect_effective_cpus
-from cs336_data.harmful import classify_nsfw, classify_toxic_speech
-from cs336_data.langid import identify_language
+from cs336_data.harmful import _load_fasttext_model, classify_nsfw, classify_toxic_speech
+from cs336_data.langid import _load_lid_model, identify_language, resolve_classifier_path
 from cs336_data.quality import clean_c4_lines, extended_quality_filter
+
+try:
+    from cs336_data import _cpp_accel as _cpp
+except ImportError:
+    _cpp = None
 
 try:
     from isal import igzip as _gz_mod
@@ -131,6 +136,60 @@ def process_single_wet_file(
     stats: Counter[str] = Counter()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+
+    use_cpp = _cpp is not None and os.environ.get("CS336_DISABLE_CPP") != "1"
+    if use_cpp:
+        lid_path = resolve_classifier_path(
+            "lid.176.bin",
+            env_var="CS336_LID_MODEL_PATH",
+            explicit_path=config.lid_model_path,
+        )
+        lid_predict_fn = _load_lid_model(str(lid_path)).f.predict
+
+        if not config.skip_harmful:
+            nsfw_path = resolve_classifier_path(
+                "dolma_fasttext_nsfw_jigsaw_model.bin",
+                env_var="CS336_NSFW_MODEL_PATH",
+                explicit_path=config.nsfw_model_path,
+            )
+            toxic_path = resolve_classifier_path(
+                "dolma_fasttext_hatespeech_jigsaw_model.bin",
+                env_var="CS336_TOXIC_MODEL_PATH",
+                explicit_path=config.toxic_model_path,
+            )
+            nsfw_predict_fn = _load_fasttext_model(str(nsfw_path)).f.predict
+            toxic_predict_fn = _load_fasttext_model(str(toxic_path)).f.predict
+        else:
+            nsfw_predict_fn = None
+            toxic_predict_fn = None
+
+        with (
+            _gz_mod.open(wet_path, "rb") as raw_in,
+            _gz_mod.open(tmp_path, "wb", compresslevel=2) as out_f,
+        ):
+            stats_dict = _cpp.process_wet_stream(
+                raw_in.read,
+                out_f.write,
+                lid_predict_fn,
+                nsfw_predict_fn,
+                toxic_predict_fn,
+                config.min_chars,
+                config.max_chars,
+                config.max_non_ascii_ratio,
+                config.en_threshold,
+                config.lid_max_chars,
+                config.strict_c4_lines,
+                config.max_words,
+                config.min_sentences,
+                config.skip_harmful,
+                config.nsfw_threshold,
+                config.toxic_threshold,
+                config.harmful_max_chars,
+            )
+
+        tmp_path.replace(output_path)
+        stats_sidecar.write_text(json.dumps(stats_dict), encoding="utf-8")
+        return stats_dict
 
     min_chars = config.min_chars
     max_chars = config.max_chars

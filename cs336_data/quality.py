@@ -13,6 +13,15 @@ import fasttext
 
 from cs336_data.common import get_shared_assets_path
 
+try:
+    from cs336_data import _cpp_accel as _cpp
+except ImportError:
+    _cpp = None
+
+
+def _use_cpp() -> bool:
+    return _cpp is not None and os.environ.get("CS336_DISABLE_CPP") != "1"
+
 if hasattr(fasttext.FastText, "eprint"):
     fasttext.FastText.eprint = lambda *args, **kwargs: None
 
@@ -73,6 +82,8 @@ def gopher_quality_filter(text: str) -> bool:
     - Have more than 30% of lines ending with an ellipsis ('...').
     - Contain fewer than 80% of words with at least one alphabetic character.
     """
+    if _use_cpp():
+        return bool(_cpp.gopher_quality_filter(text))
     if not text or not text.strip():
         return False
 
@@ -107,6 +118,8 @@ def clean_c4_lines(text: str, strict_terminal_punct: bool = False) -> str:
             punctuation (matching strict C4). If False, drop short non-terminal lines
             (< 5 words) while keeping longer headings/titles.
     """
+    if _use_cpp():
+        return _cpp.clean_c4_lines(text, strict_terminal_punct)
     if not text:
         return ""
 
@@ -172,6 +185,8 @@ def extended_quality_filter(
     min_sentences: int = 3,
 ) -> bool:
     """Single-pass Extended Gopher + C4 + FineWeb quality filter for production pretraining data."""
+    if _use_cpp():
+        return bool(_cpp.extended_quality_filter(text, max_words, min_sentences))
     if not text or not text.strip():
         return False
 
