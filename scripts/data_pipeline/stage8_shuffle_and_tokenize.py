@@ -1,4 +1,4 @@
-"""Stage 8: Global document shuffle and fast streaming GPT-2 tokenization to uint16 .bin."""
+"""Stage 8: Resumable global document shuffle and fast streaming GPT-2 tokenization to uint16 .bin."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import argparse
 import concurrent.futures
 import gzip
 import json
-import os
 import random
 import time
 from pathlib import Path
@@ -49,8 +48,18 @@ def shuffle_and_tokenize(
     seed: int = 42,
     chunk_size: int = 2048,
     num_workers: int | None = None,
+    resume: bool = True,
 ) -> dict:
     """Globally shuffle documents from .jsonl.gz shards and stream-tokenize to np.uint16 .bin."""
+    stats_path = output_bin.with_suffix(".stats.json")
+    if resume and output_bin.exists() and stats_path.exists():
+        try:
+            cached = json.loads(stats_path.read_text(encoding="utf-8"))
+            if output_bin.stat().st_size == cached.get("total_tokens", -1) * 2:
+                return cached
+        except (OSError, json.JSONDecodeError):
+            pass
+
     t0 = time.perf_counter()
     shards = sorted(input_dir.glob("*.jsonl.gz"))
     if not shards:
@@ -105,18 +114,20 @@ def shuffle_and_tokenize(
         "file_size_mb": round(file_bytes / (1024 * 1024), 2),
         "elapsed_seconds": round(time.perf_counter() - t0, 2),
     }
-    stats_path = output_bin.with_suffix(".stats.json")
-    stats_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    tmp_stats = stats_path.with_suffix(stats_path.suffix + ".tmp")
+    tmp_stats.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    tmp_stats.replace(stats_path)
     return report
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 8 global shuffle and GPT-2 uint16 tokenization.")
+    parser = argparse.ArgumentParser(description="Stage 8 resumable global shuffle & GPT-2 tokenization.")
     parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--output-bin", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--chunk-size", type=int, default=2048)
     parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args()
 
     report = shuffle_and_tokenize(
@@ -125,6 +136,7 @@ def main() -> None:
         seed=args.seed,
         chunk_size=args.chunk_size,
         num_workers=args.num_workers,
+        resume=not args.no_resume,
     )
     print(json.dumps(report, indent=2))
 

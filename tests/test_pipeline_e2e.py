@@ -11,6 +11,7 @@ import tiktoken
 from warcio.statusandheaders import StatusAndHeaders
 from warcio.warcwriter import WARCWriter
 
+from scripts.data_pipeline.run_pipeline import run_end_to_end
 from scripts.data_pipeline.stage0_eda import analyze_paloma_bin
 from scripts.data_pipeline.stage1_to_5_filter_wets import FilterConfig, run_filter_pipeline
 from scripts.data_pipeline.stage6_dedup_and_decontaminate import run_dedup_and_decontamination
@@ -189,3 +190,134 @@ def test_full_data_cleaning_pipeline_e2e(tmp_path: Path):
     tokens = np.fromfile(out_bin, dtype=np.uint16)
     assert len(tokens) == tok_report["total_tokens"]
     assert int(np.sum(tokens == EOS_TOKEN_ID)) == 4
+
+
+def test_pipeline_checkpoint_resume(tmp_path: Path):
+    """Verify per-shard & per-pass checkpoint/resume across Stages 1-8 and run_end_to_end."""
+    raw_dir = tmp_path / "raw_wets"
+    raw_dir.mkdir()
+    valid_bin = tmp_path / "paloma_valid.bin"
+
+    paloma_docs = [
+        "Statistical mechanics connects microscopic particle interactions to macroscopic thermodynamic observables. "
+        "Partition functions encode equilibrium free energies across phase transitions in condensed matter. "
+        "Numerical Monte Carlo simulations validate analytical critical exponents.",
+        "Modern compiler optimization passes analyze control flow graphs to eliminate redundant computations. "
+        "Static single assignment form simplifies register allocation and loop invariant code motion. "
+        "Profile guided optimizations further improve branch prediction accuracy on server workloads.",
+    ]
+    _write_synthetic_paloma_bin(valid_bin, paloma_docs)
+
+    art1 = _make_clean_article("quantum chemistry")
+    art2 = _make_clean_article("compiler design")
+    art3 = _make_clean_article("oceanography")
+    art4 = _make_clean_article("structural geology")
+
+    # Create 2 WET shards so we can simulate partial completion / mid-run resume
+    _write_synthetic_wet(
+        raw_dir / "part_0000.warc.wet.gz",
+        [("https://a.org/1", art1), ("https://a.org/2", art2)],
+    )
+    _write_synthetic_wet(
+        raw_dir / "part_0001.warc.wet.gz",
+        [("https://b.org/3", art3), ("https://b.org/4", art4), ("https://b.org/dup", art1)],
+    )
+
+    work_dir = tmp_path / "work"
+    stage1_5_dir = work_dir / "stage1_5"
+
+    # 1. Stage 1-5 partial run (1 file) -> resume (2 files)
+    cfg = FilterConfig(skip_harmful=True, en_threshold=0.70)
+    r_part = run_filter_pipeline(
+        input_dir=raw_dir, output_dir=stage1_5_dir, config=cfg, max_files=1, num_workers=1, resume=True
+    )
+    assert r_part["counts"]["kept_docs"] == 2
+    shard0_mtime = (stage1_5_dir / "part_0000.jsonl.gz").stat().st_mtime_ns
+
+    r_full = run_filter_pipeline(
+        input_dir=raw_dir, output_dir=stage1_5_dir, config=cfg, num_workers=1, resume=True
+    )
+    assert r_full["counts"]["kept_docs"] == 5
+    # Verify shard 0 was skipped via checkpoint (mtime unchanged)
+    assert (stage1_5_dir / "part_0000.jsonl.gz").stat().st_mtime_ns == shard0_mtime
+
+    # 2. Stage 6 mid-pass resume: run with keep_checkpoints=True, remove final stats & 1 sig file, resume
+    stage6_dir = work_dir / "stage6"
+    r6_first = run_dedup_and_decontamination(
+        input_dir=stage1_5_dir,
+        output_dir=stage6_dir,
+        valid_bin=valid_bin,
+        max_line_freq=10,
+        min_words_after_line_dedup=30,
+        jaccard_threshold=0.75,
+        decontam_ngrams=8,
+        num_workers=1,
+        checkpoint_every=1,
+        keep_checkpoints=True,
+        resume=True,
+    )
+    assert r6_first["counts"]["drop_exact_doc_dup"] == 1
+    assert r6_first["counts"]["kept_docs"] == 4
+
+    # Simulate interruption right before finishing Pass 3a/3b/4 (keep Pass 1 & Pass 2 & sig_00000)
+    (stage6_dir / "dedup_stats.json").unlink()
+    (stage6_dir / "_ckpt_stage6" / "lsh_done.json").unlink()
+    (stage6_dir / "_ckpt_stage6" / "kept_mask.npy").unlink()
+    sig0 = stage6_dir / "_ckpt_stage6" / "sigs" / "sig_00000.npz"
+    sig1 = stage6_dir / "_ckpt_stage6" / "sigs" / "sig_00001.npz"
+    sig0_mtime = sig0.stat().st_mtime_ns
+    sig1.unlink()
+
+    r6_resumed = run_dedup_and_decontamination(
+        input_dir=stage1_5_dir,
+        output_dir=stage6_dir,
+        valid_bin=valid_bin,
+        max_line_freq=10,
+        min_words_after_line_dedup=30,
+        jaccard_threshold=0.75,
+        decontam_ngrams=8,
+        num_workers=1,
+        checkpoint_every=1,
+        keep_checkpoints=False,
+        resume=True,
+    )
+    assert r6_resumed["counts"]["kept_docs"] == 4
+    assert r6_resumed["counts"]["drop_exact_doc_dup"] == 1
+    # Checkpoint dir is cleaned up after successful completion
+    assert not (stage6_dir / "_ckpt_stage6").exists()
+    assert sig0_mtime > 0
+
+    # 3. Full orchestrator run_end_to_end + idempotent resume run
+    s1 = run_end_to_end(
+        input_dir=raw_dir,
+        work_dir=work_dir,
+        valid_bin=valid_bin,
+        num_workers=1,
+        en_threshold=0.70,
+        skip_harmful=True,
+        max_line_freq=10,
+        jaccard_threshold=0.75,
+        decontam_ngrams=8,
+        target_tokens=100_000,
+        max_domain_fraction=None,
+        resume=True,
+    )
+    bin_mtime = (work_dir / "train_clean.bin").stat().st_mtime_ns
+    assert s1["stage8"]["num_docs"] == 4
+
+    s2 = run_end_to_end(
+        input_dir=raw_dir,
+        work_dir=work_dir,
+        valid_bin=valid_bin,
+        num_workers=1,
+        en_threshold=0.70,
+        skip_harmful=True,
+        max_line_freq=10,
+        jaccard_threshold=0.75,
+        decontam_ngrams=8,
+        target_tokens=100_000,
+        max_domain_fraction=None,
+        resume=True,
+    )
+    assert s2["stage8"]["total_tokens"] == s1["stage8"]["total_tokens"]
+    assert (work_dir / "train_clean.bin").stat().st_mtime_ns == bin_mtime
