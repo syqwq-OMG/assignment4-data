@@ -209,28 +209,32 @@ def test_pipeline_checkpoint_resume(tmp_path: Path):
     _write_synthetic_paloma_bin(valid_bin, paloma_docs)
 
     art1 = (
-        "Quantum chemistry applies wave mechanics to explain covalent bonding and molecular orbital geometry. "
-        "Density functional theory approximates electronic exchange correlation energies for large organic catalysts. "
-        "Computational chemists benchmark basis sets against high precision coupled cluster reference calculations. "
-        "Modern GPU clusters accelerate ab initio molecular dynamics across picosecond reaction trajectories."
+        "Quantum chemistry applies wave mechanics to explain covalent bonding and molecular orbital geometry in great detail. "
+        "Density functional theory approximates electronic exchange correlation energies for large organic catalysts and metal complexes. "
+        "Computational chemists benchmark basis sets against high precision coupled cluster reference calculations across the periodic table. "
+        "Modern GPU clusters accelerate ab initio molecular dynamics across picosecond reaction trajectories in solution. "
+        "These advances allow researchers to predict reaction barriers and spectroscopic properties before laboratory synthesis begins."
     )
     art2 = (
-        "Modern compiler engineering transforms abstract syntax trees into optimized machine instructions cleanly. "
-        "Register allocators color interference graphs to minimize expensive memory spills inside inner loops. "
-        "Vectorization passes pack scalar floating point operations into wide SIMD lanes for throughput. "
-        "Continuous benchmark suites detect code generation regressions across diverse target architectures."
+        "Modern compiler engineering transforms abstract syntax trees into optimized machine instructions with minimal overhead. "
+        "Register allocators color interference graphs to minimize expensive memory spills inside performance critical inner loops. "
+        "Vectorization passes pack scalar floating point operations into wide SIMD lanes to maximize arithmetic throughput on modern processors. "
+        "Continuous benchmark suites detect code generation regressions across diverse target architectures and operating systems. "
+        "Well engineered toolchains enable developers to write readable high level software without sacrificing native execution speed."
     )
     art3 = (
-        "Physical oceanography investigates thermohaline circulation currents transporting heat across polar basins. "
-        "Autonomous profiling floats measure salinity and temperature gradients from surface waters to abyssal plains. "
-        "Satellite altimetry monitors mesoscale eddies that govern regional nutrient mixing and marine productivity. "
-        "Coupled atmosphere ocean models project multi decadal sea level rise under emission scenarios."
+        "Physical oceanography investigates thermohaline circulation currents that transport thermal energy across polar and equatorial basins. "
+        "Autonomous profiling floats measure salinity and temperature gradients from surface waters down to deep abyssal plains. "
+        "Satellite altimetry monitors mesoscale eddies that govern regional nutrient mixing and marine primary productivity worldwide. "
+        "Coupled atmosphere and ocean models project multi decadal sea level rise under alternative greenhouse emission scenarios. "
+        "Long term observational arrays remain vital for calibrating numerical forecasts of coastal climate variability."
     )
     art4 = (
-        "Structural geology interprets rock deformation patterns formed along convergent tectonic plate boundaries. "
-        "Field geologists map anticlines, thrust faults, and metamorphic foliations across alpine mountain belts. "
-        "Radiometric zircon dating constrains the absolute timing of crustal thickening and subsequent exhumation. "
-        "Seismic reflection surveys image deep sedimentary strata beneath continental margins and foreland basins."
+        "Structural geology interprets rock deformation patterns formed along convergent tectonic plate boundaries over geologic time. "
+        "Field geologists map anticlines, thrust faults, and metamorphic foliations across rugged alpine mountain belts and plateaus. "
+        "Radiometric zircon dating constrains the absolute timing of crustal thickening, magmatism, and subsequent tectonic exhumation. "
+        "Seismic reflection surveys image deep sedimentary strata beneath continental margins and adjacent foreland basins cleanly. "
+        "Integrating field measurements with mechanical modeling clarifies how lithospheric stresses shape regional landscapes."
     )
 
     # Create 2 WET shards so we can simulate partial completion / mid-run resume
