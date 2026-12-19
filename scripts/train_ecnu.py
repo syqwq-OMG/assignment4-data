@@ -18,6 +18,10 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+# Prevent OpenMP/MKL oversubscription on cgroup-throttled containers before importing torch
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+
 import numpy as np
 import numpy.typing as npt
 import torch
@@ -126,6 +130,10 @@ def estimate_dev_loss(
 
 
 def train_ecnu(cfg: ECNUConfig) -> dict:
+    # Avoid OpenMP thread oversubscription on cgroup-throttled containers (e.g. 2 vCPUs on 192-core host)
+    os.environ.setdefault("OMP_NUM_THREADS", "2")
+    os.environ.setdefault("MKL_NUM_THREADS", "2")
+    torch.set_num_threads(min(torch.get_num_threads(), 2))
     if torch.cuda.is_available():
         torch.set_float32_matmul_precision("high")
 
