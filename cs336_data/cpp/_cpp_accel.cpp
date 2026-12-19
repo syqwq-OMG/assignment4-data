@@ -1055,6 +1055,17 @@ struct Utf8Stats {
 
 Utf8Stats inspect_utf8(const char* raw, size_t raw_len, size_t max_chars_limit) noexcept {
     Utf8Stats st{};
+    // AVX2/AVX-512 auto-vectorized pure-ASCII fast path
+    unsigned char or_all = 0;
+    for (size_t i = 0; i < raw_len; ++i) {
+        or_all |= static_cast<unsigned char>(raw[i]);
+    }
+    if ((or_all & 0x80u) == 0) {
+        st.char_len = raw_len;
+        st.head_chars = std::min(raw_len, static_cast<size_t>(4000));
+        return st;
+    }
+
     size_t i = 0;
     while (i < raw_len) {
         unsigned char b0 = static_cast<unsigned char>(raw[i]);
@@ -1507,24 +1518,28 @@ PyObject* py_process_wet_stream(PyObject*, PyObject* args) {
         if (!ok || hdr_start == std::string::npos) break;
         reader.pos = hdr_start;
 
-        // Locate header end (\r\n\r\n or \n\n)
+        // Locate header end (\r\n\r\n or \n\n) within bounded window (never scan whole 4 MiB buffer!)
         size_t hdr_end = std::string::npos;
         size_t sep_len = 0;
         while (true) {
-            size_t crlf = reader.buf.find("\r\n\r\n", reader.pos);
-            size_t lf = reader.buf.find("\n\n", reader.pos);
-            if (crlf != std::string::npos && (lf == std::string::npos || crlf < lf)) {
-                hdr_end = crlf;
-                sep_len = 4;
-                break;
-            }
-            if (lf != std::string::npos) {
-                hdr_end = lf;
+            size_t avail = reader.buf.size() - reader.pos;
+            size_t win_len = std::min(avail, static_cast<size_t>(65536));
+            std::string_view win(reader.buf.data() + reader.pos, win_len);
+            size_t crlf = win.find("\r\n\r\n");
+            size_t lf_limit = (crlf != std::string_view::npos) ? crlf : win_len;
+            size_t lf = win.substr(0, lf_limit).find("\n\n");
+            if (lf != std::string_view::npos) {
+                hdr_end = reader.pos + lf;
                 sep_len = 2;
                 break;
             }
-            if (reader.eof) break;
-            if (!reader.ensure(reader.buf.size() - reader.pos + 64 * 1024)) {
+            if (crlf != std::string_view::npos) {
+                hdr_end = reader.pos + crlf;
+                sep_len = 4;
+                break;
+            }
+            if (reader.eof || avail >= 65536) break;
+            if (!reader.ensure(avail + 64 * 1024)) {
                 ok = false;
                 break;
             }
