@@ -208,10 +208,30 @@ def test_pipeline_checkpoint_resume(tmp_path: Path):
     ]
     _write_synthetic_paloma_bin(valid_bin, paloma_docs)
 
-    art1 = _make_clean_article("quantum chemistry")
-    art2 = _make_clean_article("compiler design")
-    art3 = _make_clean_article("oceanography")
-    art4 = _make_clean_article("structural geology")
+    art1 = (
+        "Quantum chemistry applies wave mechanics to explain covalent bonding and molecular orbital geometry. "
+        "Density functional theory approximates electronic exchange correlation energies for large organic catalysts. "
+        "Computational chemists benchmark basis sets against high precision coupled cluster reference calculations. "
+        "Modern GPU clusters accelerate ab initio molecular dynamics across picosecond reaction trajectories."
+    )
+    art2 = (
+        "Modern compiler engineering transforms abstract syntax trees into optimized machine instructions cleanly. "
+        "Register allocators color interference graphs to minimize expensive memory spills inside inner loops. "
+        "Vectorization passes pack scalar floating point operations into wide SIMD lanes for throughput. "
+        "Continuous benchmark suites detect code generation regressions across diverse target architectures."
+    )
+    art3 = (
+        "Physical oceanography investigates thermohaline circulation currents transporting heat across polar basins. "
+        "Autonomous profiling floats measure salinity and temperature gradients from surface waters to abyssal plains. "
+        "Satellite altimetry monitors mesoscale eddies that govern regional nutrient mixing and marine productivity. "
+        "Coupled atmosphere ocean models project multi decadal sea level rise under emission scenarios."
+    )
+    art4 = (
+        "Structural geology interprets rock deformation patterns formed along convergent tectonic plate boundaries. "
+        "Field geologists map anticlines, thrust faults, and metamorphic foliations across alpine mountain belts. "
+        "Radiometric zircon dating constrains the absolute timing of crustal thickening and subsequent exhumation. "
+        "Seismic reflection surveys image deep sedimentary strata beneath continental margins and foreland basins."
+    )
 
     # Create 2 WET shards so we can simulate partial completion / mid-run resume
     _write_synthetic_wet(
