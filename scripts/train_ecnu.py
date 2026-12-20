@@ -26,7 +26,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 import torch.nn.functional as F
-from torch.distributed import destroy_process_group, init_process_group
+from torch.distributed import barrier, destroy_process_group, init_process_group
 from torch.nn.parallel import DistributedDataParallel as DDP
 from tqdm import trange
 
@@ -236,6 +236,7 @@ def train_ecnu(cfg: ECNUConfig) -> dict:
         model = torch.compile(model)
     if is_ddp:
         model = DDP(model, device_ids=[int(os.environ["LOCAL_RANK"])])
+    raw_model = model.module if is_ddp else model
 
     param_dict = {pn: p for pn, p in model.named_parameters() if p.requires_grad}
     optim_groups = [
@@ -310,33 +311,40 @@ def train_ecnu(cfg: ECNUConfig) -> dict:
         if is_master and i % cfg.training.log_interval == 0:
             _log_metric({"train_loss": round(loss_float, 6), "lr": lr}, step=i)
 
-        if i != 0 and i % cfg.training.eval_interval == 0 and is_master:
-            dev_loss = estimate_dev_loss(
-                model=model,
-                dev_dataset=dev_data,
-                batch_size=cfg.training.eval_batch_size,
-                eval_iters=cfg.training.eval_iterations,
-                device=device,
-                context_length=cfg.model.context_length,
-                amp_ctx=amp_ctx,
-            )
-            eval_history.append((i, dev_loss))
-            elapsed = time.perf_counter() - t_start
-            logger.info(
-                f"Step {i:>6d}/{cfg.training.train_steps} | train_loss={loss_float:.4f} | "
-                f"eval_loss={dev_loss:.4f} | lr={lr:.2e} | elapsed={elapsed:.1f}s"
-            )
-            _log_metric({"eval_loss": round(dev_loss, 6)}, step=i)
+        if i != 0 and i % cfg.training.eval_interval == 0:
+            if is_ddp:
+                barrier()
+            if is_master:
+                dev_loss = estimate_dev_loss(
+                    model=raw_model,
+                    dev_dataset=dev_data,
+                    batch_size=cfg.training.eval_batch_size,
+                    eval_iters=cfg.training.eval_iterations,
+                    device=device,
+                    context_length=cfg.model.context_length,
+                    amp_ctx=amp_ctx,
+                )
+                eval_history.append((i, dev_loss))
+                elapsed = time.perf_counter() - t_start
+                logger.info(
+                    f"Step {i:>6d}/{cfg.training.train_steps} | train_loss={loss_float:.4f} | "
+                    f"eval_loss={dev_loss:.4f} | lr={lr:.2e} | elapsed={elapsed:.1f}s"
+                )
+                _log_metric({"eval_loss": round(dev_loss, 6)}, step=i)
 
-            if cfg.training.save_checkpoints:
-                ckpt_dir = cfg.paths.model_output / f"step_{i:010d}"
-                ckpt_dir.mkdir(parents=True, exist_ok=True)
-                torch.save(model.state_dict(), ckpt_dir / "model.pt")
+                if cfg.training.save_checkpoints:
+                    ckpt_dir = cfg.paths.model_output / f"step_{i:010d}"
+                    ckpt_dir.mkdir(parents=True, exist_ok=True)
+                    torch.save(raw_model.state_dict(), ckpt_dir / "model.pt")
+            if is_ddp:
+                barrier()
 
     summary: dict = {}
+    if is_ddp:
+        barrier()
     if is_master:
         final_dev_loss = estimate_dev_loss(
-            model=model,
+            model=raw_model,
             dev_dataset=dev_data,
             batch_size=cfg.training.eval_batch_size,
             eval_iters=cfg.training.eval_iterations,
@@ -370,7 +378,7 @@ def train_ecnu(cfg: ECNUConfig) -> dict:
         )
 
         if cfg.training.save_checkpoints:
-            torch.save(model.state_dict(), cfg.paths.model_output / "model.pt")
+            torch.save(raw_model.state_dict(), cfg.paths.model_output / "model.pt")
 
         if exp_logger is not None and exp_logger[0] == "wandb":
             exp_logger[1].finish()
@@ -378,6 +386,7 @@ def train_ecnu(cfg: ECNUConfig) -> dict:
             exp_logger[1].finish()
 
     if is_ddp:
+        barrier()
         destroy_process_group()
 
     return summary
@@ -390,6 +399,7 @@ def main() -> None:
     parser.add_argument("--model-output", type=Path, required=True)
     parser.add_argument("--train-steps", type=int, default=100_000)
     parser.add_argument("--train-batch-size", type=int, default=128)
+    parser.add_argument("--eval-batch-size", type=int, default=None)
     parser.add_argument("--grad-accum-steps", type=int, default=1)
     parser.add_argument("--eval-interval", type=int, default=2_000)
     parser.add_argument("--eval-iterations", type=int, default=1_000)
@@ -412,7 +422,7 @@ def main() -> None:
         training=ECNUTrainingConfig(
             seed=args.seed,
             train_batch_size=args.train_batch_size,
-            eval_batch_size=args.train_batch_size,
+            eval_batch_size=args.eval_batch_size if args.eval_batch_size is not None else args.train_batch_size,
             train_steps=args.train_steps,
             gradient_accumulation_steps=args.grad_accum_steps,
             compile=not args.no_compile,
