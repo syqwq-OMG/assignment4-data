@@ -1,68 +1,273 @@
-"""
-Train a language model on one or multiple GPUs.
-
-The training config is hard-coded below. Pass the path to your GPT-2-tokenized
-dataset with `--train-bin`.
-
-To run single-GPU training:
-
-```
-uv run python scripts/train.py --train-bin /root/data/your_data.bin
-```
-
-To run the final multi-GPU training job on Modal with 8 B200 GPUs:
-
-```
-uv run modal run scripts/train.py --train-bin /root/data/your_data.bin
-```
-"""
-
 from __future__ import annotations
 
 import argparse
 import json
-import logging
 import os
-import shutil
-import subprocess
-import sys
 import time
+
+from contextlib import nullcontext
 from dataclasses import asdict
+from datetime import timedelta
 from pathlib import Path
 
+# ============================================================
+# NCCL settings for RTX 5090
+# ============================================================
+
+os.environ["NCCL_SHM_DISABLE"] = "1"
+os.environ["NCCL_IB_DISABLE"] = "1"
+os.environ["NCCL_ALGO"] = "Ring"
+
 import numpy as np
-import numpy.typing as npt
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
-import wandb
-from rich.pretty import pprint as pprint
-from rich.traceback import install
-from torch.distributed import destroy_process_group, init_process_group
+
 from torch.nn.parallel import DistributedDataParallel as DDP
-from tqdm import tqdm, trange
+from tqdm import trange
 
 from cs336_basics.data import get_batch
 from cs336_basics.model import BasicsTransformerLM
 from cs336_basics.optimizer import get_cosine_lr
 from cs336_basics.train_config import Config, PathsConfig
-from cs336_data.modal_utils import MODAL_SECRETS, VOLUME_MOUNTS, app, build_image
 
-logger = logging.getLogger(__name__)
-N_GPUS = 8
-DEFAULT_MODAL_VALID_BIN = "/shared-data/tokenized_paloma_c4_100_domains_validation.bin"
-DEFAULT_MODAL_MODEL_OUTPUT = "/root/data/output/your_data"
-LOCAL_DATA_DIR = Path("/tmp/data")
-EPHEMERAL_DISK_MB = 52_4288
 
-if torch.cuda.is_available():
+# ============================================================
+# 1. Experiment tracking
+# ============================================================
+
+def init_tracker(cfg, world_size):
+
+    config_dict = asdict(cfg)
+
+    config_dict["paths"] = {
+        k: str(v)
+        for k, v in config_dict["paths"].items()
+    }
+
+    config_dict["world_size"] = world_size
+
+    config_dict["global_batch_size"] = (
+        cfg.training.train_batch_size
+        * world_size
+        * cfg.training.gradient_accumulation_steps
+    )
+
+    config_dict["total_training_tokens"] = (
+        config_dict["global_batch_size"]
+        * cfg.model.context_length
+        * cfg.training.train_steps
+    )
+
+    config_dict["gpu_name"] = torch.cuda.get_device_name(0)
+
+    config_dict["cuda_visible_devices"] = os.environ.get(
+        "CUDA_VISIBLE_DEVICES"
+    )
+
+    if cfg.training.logger_backend == "wandb":
+
+        import wandb as tracker
+
+        tracker.init(
+            project=cfg.training.wandb_project,
+            entity=cfg.training.wandb_entity,
+            name=cfg.training.experiment_name,
+            config=config_dict,
+        )
+
+    elif cfg.training.logger_backend == "swanlab":
+
+        import swanlab as tracker
+
+        Path(cfg.training.swanlab_logdir).mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        tracker.init(
+            project=cfg.training.swanlab_project,
+            workspace=cfg.training.swanlab_workspace,
+            experiment_name=cfg.training.experiment_name,
+            mode=cfg.training.swanlab_mode,
+            logdir=cfg.training.swanlab_logdir,
+            config=config_dict,
+        )
+
+    else:
+        raise ValueError(
+            f"Unknown logger: {cfg.training.logger_backend}"
+        )
+
+    return tracker
+
+
+# ============================================================
+# 2. Validation
+# ============================================================
+
+@torch.no_grad()
+def estimate_dev_loss(
+    model,
+    dev_dataset,
+    cfg,
+    device,
+):
+
+    model.eval()
+
+    losses = torch.zeros(
+        cfg.training.eval_iterations,
+        device=device,
+    )
+
+    # Use identical validation samples across groups.
+    with torch.random.fork_rng(devices=[]):
+
+        torch.random.default_generator.manual_seed(
+            cfg.training.seed + 10000
+        )
+
+        for i in range(cfg.training.eval_iterations):
+
+            x, y = get_batch(
+                dev_dataset,
+                batch_size=cfg.training.eval_batch_size,
+                context_length=cfg.model.context_length,
+                device=device,
+            )
+
+            logits = model(x)
+
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)),
+                y.reshape(-1),
+            )
+
+            losses[i] = loss.detach()
+
+    model.train()
+
+    return losses.mean().item()
+
+
+# ============================================================
+# 3. Save latest checkpoint
+# ============================================================
+
+def save_checkpoint(
+    model,
+    optimizer,
+    cfg,
+    step,
+    dev_loss,
+):
+
+    checkpoint_path = cfg.paths.model_output / "latest.pt"
+    temp_path = cfg.paths.model_output / "latest.tmp"
+
+    config_dict = asdict(cfg)
+
+    config_dict["paths"] = {
+        k: str(v)
+        for k, v in config_dict["paths"].items()
+    }
+
+    torch.save(
+        {
+            "step": step,
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "config": config_dict,
+            "eval_loss": dev_loss,
+        },
+        temp_path,
+    )
+
+    os.replace(temp_path, checkpoint_path)
+
+    print(f"Checkpoint saved: {checkpoint_path}")
+
+
+# ============================================================
+# 4. Training
+# ============================================================
+
+def train_from_config(cfg: Config):
+
+    # --------------------------------------------------------
+    # Check GPU allocation
+    # --------------------------------------------------------
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available.")
+
+    if not os.environ.get("CUDA_VISIBLE_DEVICES"):
+        raise RuntimeError(
+            "Please set CUDA_VISIBLE_DEVICES "
+            "to your assigned GPU IDs."
+        )
+
+    if torch.cuda.device_count() != 2:
+        raise RuntimeError(
+            "Exactly 2 GPUs must be visible. "
+            "Please check CUDA_VISIBLE_DEVICES."
+        )
+
+    # --------------------------------------------------------
+    # Initialize DDP
+    # --------------------------------------------------------
+
+    local_rank = int(os.environ["LOCAL_RANK"])
+
+    torch.cuda.set_device(local_rank)
+
+    dist.init_process_group(
+        backend="nccl",
+        timeout=timedelta(minutes=60),
+    )
+
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+
+    device = f"cuda:{local_rank}"
+    is_master_process = rank == 0
+
+    if world_size != 2:
+        raise ValueError(
+            "This assignment requires 2 GPUs."
+        )
+
     torch.set_float32_matmul_precision("high")
 
-install(show_locals=True)
+    torch.manual_seed(cfg.training.seed)
 
+    # --------------------------------------------------------
+    # Load datasets
+    # --------------------------------------------------------
 
-def train_from_config(cfg: Config) -> None:
-    train_data = np.memmap(cfg.paths.train_bin, dtype=np.uint16, mode="r")
-    dev_data = np.memmap(cfg.paths.valid_bin, dtype=np.uint16, mode="r")
+    train_data = np.memmap(
+        cfg.paths.train_bin,
+        dtype=np.uint16,
+        mode="r",
+    )
+
+    dev_data = np.memmap(
+        cfg.paths.valid_bin,
+        dtype=np.uint16,
+        mode="r",
+    )
+
+    if len(train_data) <= cfg.model.context_length:
+        raise ValueError("Training dataset is too small.")
+
+    if len(dev_data) <= cfg.model.context_length:
+        raise ValueError("Validation dataset is too small.")
+
+    # --------------------------------------------------------
+    # Initialize model
+    # --------------------------------------------------------
+
     model = BasicsTransformerLM(
         vocab_size=cfg.model.vocab_size,
         context_length=cfg.model.context_length,
@@ -73,319 +278,507 @@ def train_from_config(cfg: Config) -> None:
         rope_theta=cfg.model.rope_theta,
     )
 
-    # Wrap model in DDP, if we're using it.
-    is_ddp = int(os.environ.get("RANK", -1)) != -1
-    if is_ddp:
-        init_process_group(backend="nccl")
-        ddp_rank = int(os.environ["RANK"])
-        ddp_local_rank = int(os.environ["LOCAL_RANK"])
-        ddp_world_size = int(os.environ["WORLD_SIZE"])
-        device = f"cuda:{ddp_local_rank}"
-        torch.cuda.set_device(device)
-        seed = cfg.training.seed + ddp_rank  # each process gets a different seed
-        # Rank 0 does logging, file creation, etc.
-        is_master_process = ddp_rank == 0
-        if is_master_process:
-            logger.info("Using DDP")
-    else:
-        seed = cfg.training.seed
-        ddp_world_size = 1
-        is_master_process = True
+    model = model.to(device)
 
-    if is_master_process:
-        pprint(cfg)
-        pprint(model)
-        logger.info(
-            "Total number of tokens per training step: "
-            + str(
-                cfg.training.gradient_accumulation_steps
-                * ddp_world_size
-                * cfg.training.train_batch_size
-                * cfg.model.context_length
-            )
-        )
-        if cfg.training.wandb_project and cfg.training.wandb_entity:
-            wandb.init(
-                # Set the project where this run will be logged
-                entity=cfg.training.wandb_entity,
-                project=cfg.training.wandb_project,
-                config=asdict(cfg),
-                name=cfg.paths.model_output.name,
-            )
+    raw_model = model
 
-    # Seed each process differently so we can be sure that they
-    # see different data batches.
-    # NOTE: This assumes that you're using torch RNG, you may have
-    # to seed numpy too as well if your code uses numpy random functions.
-    torch.manual_seed(seed)
-
-    # Save the model config
-    if is_master_process:
-        cfg.paths.model_output.mkdir(parents=True, exist_ok=True)
-        model_config_output_path = cfg.paths.model_output / "model_config.json"
-        logger.info(f"Saving model config to {model_config_output_path}")
-        model_config = model.config
-        with open(model_config_output_path, "w") as f:
-            json.dump(model_config, f, indent=4)
-
-    torch_dtype = {
-        "float32": torch.float32,
-        "bfloat16": torch.bfloat16,
-        "float16": torch.float16,
-    }[cfg.training.dtype]
-    if is_master_process:
-        logger.info(f"Using dtype: {torch_dtype}")
-
-    amp_ctx = torch.amp.autocast(device_type="cuda", dtype=torch_dtype)
-
-    # Move model to the device
-    model = model.to(cfg.training.device)
-
-    # compile the model, requires torch 2.0
     if cfg.training.compile:
         model = torch.compile(model)
 
-    if is_ddp:
-        model = DDP(model, device_ids=[ddp_local_rank])
+    model = DDP(
+        model,
+        device_ids=[local_rank],
+    )
 
-    # Set up the AdamW optimizer.
-    # First, we need to group the parameters that should
-    # be decayed and those that shouldn't.
-    # In particular, we do not apply decay on 1D parameters (e.g., biases and RMSNorms)
-    # filter out those that do not require grad
-    param_dict = {pn: p for pn, p in model.named_parameters() if p.requires_grad}
-    params_to_decay = [p for _, p in param_dict.items() if p.dim() >= 2]
-    params_to_not_decay = [p for _, p in param_dict.items() if p.dim() < 2]
-    optim_groups = [
-        {"params": params_to_decay, "weight_decay": cfg.training.weight_decay},
-        {"params": params_to_not_decay, "weight_decay": 0.0},
+    # Different sampling seeds for each GPU.
+    torch.manual_seed(cfg.training.seed + rank)
+
+    # --------------------------------------------------------
+    # Training information
+    # --------------------------------------------------------
+
+    accumulation_steps = (
+        cfg.training.gradient_accumulation_steps
+    )
+
+    global_batch_size = (
+        cfg.training.train_batch_size
+        * world_size
+        * accumulation_steps
+    )
+
+    tokens_per_step = (
+        global_batch_size
+        * cfg.model.context_length
+    )
+
+    total_training_tokens = (
+        tokens_per_step
+        * cfg.training.train_steps
+    )
+
+    tracker = None
+
+    if is_master_process:
+
+        cfg.paths.model_output.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        tracker = init_tracker(cfg, world_size)
+
+        total_params = sum(
+            p.numel() for p in raw_model.parameters()
+        )
+
+        print("=" * 60)
+        print("Assignment 4: Data")
+        print("=" * 60)
+
+        print(
+            "CUDA_VISIBLE_DEVICES:",
+            os.environ["CUDA_VISIBLE_DEVICES"],
+        )
+
+        print(f"GPU count: {world_size}")
+        print(f"GPU name: {torch.cuda.get_device_name(0)}")
+        print(f"Model parameters: {total_params:,}")
+        print(f"Global batch size: {global_batch_size}")
+        print(f"Tokens per step: {tokens_per_step:,}")
+        print(f"Training steps: {cfg.training.train_steps:,}")
+        print(f"Total training tokens: {total_training_tokens:,}")
+        print(f"Dataset tokens: {len(train_data):,}")
+        print(f"Validation tokens: {len(dev_data):,}")
+        print(f"Logger: {cfg.training.logger_backend}")
+
+        print("=" * 60)
+
+        with open(
+            cfg.paths.model_output / "model_config.json",
+            "w",
+            encoding="utf-8",
+        ) as f:
+            json.dump(asdict(cfg.model), f, indent=4)
+
+        with open(
+            cfg.paths.model_output / "training_config.json",
+            "w",
+            encoding="utf-8",
+        ) as f:
+            json.dump(asdict(cfg.training), f, indent=4)
+
+    # --------------------------------------------------------
+    # Initialize AdamW optimizer
+    # --------------------------------------------------------
+
+    decay_params = [
+        p for p in model.parameters()
+        if p.requires_grad and p.dim() >= 2
     ]
-    # Create AdamW optimizer and use the fused version if it is available
+
+    no_decay_params = [
+        p for p in model.parameters()
+        if p.requires_grad and p.dim() < 2
+    ]
+
     optimizer = torch.optim.AdamW(
-        optim_groups,
+        [
+            {
+                "params": decay_params,
+                "weight_decay": cfg.training.weight_decay,
+            },
+            {
+                "params": no_decay_params,
+                "weight_decay": 0.0,
+            },
+        ],
         lr=cfg.training.lr,
-        betas=(cfg.training.adam_beta1, cfg.training.adam_beta2),
+        betas=(
+            cfg.training.adam_beta1,
+            cfg.training.adam_beta2,
+        ),
         eps=cfg.training.adam_eps,
         fused=True,
     )
 
-    # Get the first batch
-    batch_x, batch_y = get_batch(
-        train_data,
-        batch_size=cfg.training.train_batch_size,
-        context_length=cfg.model.context_length,
-        device=cfg.training.device,
+    torch_dtype = {
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+    }[cfg.training.dtype]
+
+    optimizer.zero_grad(set_to_none=True)
+
+    model.train()
+
+    progress_bar = trange(
+        cfg.training.train_steps,
+        desc="Training",
+        disable=not is_master_process,
     )
-    for i in (pbar := trange(cfg.training.train_steps, desc="Training", disable=not is_master_process)):
+
+    # --------------------------------------------------------
+    # Initialize timing
+    # --------------------------------------------------------
+
+    dist.barrier()
+    torch.cuda.synchronize()
+
+    training_start_time = time.perf_counter()
+    last_log_time = training_start_time
+
+    validation_losses = []
+
+    # ========================================================
+    # Training loop
+    # ========================================================
+
+    for i in progress_bar:
+
+        step = i + 1
+
+        # Learning rate schedule
         lr = get_cosine_lr(
             i,
             max_learning_rate=cfg.training.lr,
             min_learning_rate=cfg.training.lr * 0.1,
-            warmup_iters=int(cfg.training.train_steps * cfg.training.warmup_ratio),
+            warmup_iters=int(
+                cfg.training.train_steps
+                * cfg.training.warmup_ratio
+            ),
             cosine_cycle_iters=cfg.training.train_steps,
         )
+
         for param_group in optimizer.param_groups:
             param_group["lr"] = lr
 
-        for micro_step_idx in range(cfg.training.gradient_accumulation_steps):
-            if is_ddp:
-                # When using DDP, don't all-reduce gradients until the last step.
-                model.require_backward_grad_sync = micro_step_idx == cfg.training.gradient_accumulation_steps - 1
+        step_loss = torch.zeros(
+            (),
+            device=device,
+        )
 
-            with amp_ctx:
-                logits = model(batch_x)
+        # ----------------------------------------------------
+        # Gradient accumulation
+        # ----------------------------------------------------
 
-                # immediately async prefetch next batch while model is doing the forward pass on the GPU
-                next_batch_x, next_batch_y = get_batch(
-                    train_data,
-                    batch_size=cfg.training.train_batch_size,
-                    context_length=cfg.model.context_length,
-                    device=cfg.training.device,
-                )
+        for micro_step in range(accumulation_steps):
 
-                # Calculate the loss with the logits
-                loss = (
-                    F.cross_entropy(logits.view(-1, logits.size(-1)), batch_y.view(-1))
-                    / cfg.training.gradient_accumulation_steps
-                )
+            x, y = get_batch(
+                train_data,
+                batch_size=cfg.training.train_batch_size,
+                context_length=cfg.model.context_length,
+                device=device,
+            )
 
-            loss.backward()
+            sync_context = (
+                model.no_sync()
+                if micro_step < accumulation_steps - 1
+                else nullcontext()
+            )
 
-            batch_x = next_batch_x
-            batch_y = next_batch_y
+            with sync_context:
+
+                with torch.autocast(
+                    device_type="cuda",
+                    dtype=torch_dtype,
+                    enabled=torch_dtype != torch.float32,
+                ):
+
+                    logits = model(x)
+
+                    loss = F.cross_entropy(
+                        logits.reshape(-1, logits.size(-1)),
+                        y.reshape(-1),
+                    )
+
+                    loss = loss / accumulation_steps
+
+                loss.backward()
+
+                step_loss += loss.detach()
+
+        # ----------------------------------------------------
+        # Gradient clipping
+        # ----------------------------------------------------
 
         if cfg.training.max_grad_norm is not None:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.max_grad_norm)
+
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                cfg.training.max_grad_norm,
+            )
 
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
-        loss_float = loss.item() * cfg.training.gradient_accumulation_steps
+        metrics = {}
 
-        if is_master_process:
-            pbar.set_description(f"Training step {i}, Loss: {loss_float:.4f}")
-            if cfg.training.wandb_project and i % cfg.training.log_interval == 0:
-                wandb.log({"train_loss": loss_float, "lr": lr}, step=i)
+        # ----------------------------------------------------
+        # Training logs
+        # ----------------------------------------------------
 
-        if i != 0 and i % cfg.training.eval_interval == 0 and is_master_process:
-            dev_loss = estimate_dev_loss(
-                model=model,
-                dev_dataset=dev_data,
-                batch_size=cfg.training.eval_batch_size,
-                eval_iters=cfg.training.eval_iterations,
-                device=cfg.training.device,
-                context_length=cfg.model.context_length,
+        if step % cfg.training.log_interval == 0:
+
+            dist.all_reduce(
+                step_loss,
+                op=dist.ReduceOp.SUM,
             )
-            logger.info(f"Estimated validation loss: {dev_loss}")
-            if cfg.training.wandb_project:
-                wandb.log({"eval_loss": dev_loss}, step=i)
 
-            if cfg.training.save_checkpoints:
-                model_weights_output_path = cfg.paths.model_output / f"step_{i:010d}" / "model.pt"
-                model_weights_output_path.parent.mkdir(parents=True, exist_ok=True)
+            step_loss /= world_size
 
-                # Need both config and weights to load the model
-                # Write config:
-                with open(model_weights_output_path.parent / "model_config.json", "w") as f:
-                    json.dump(model_config, f, indent=4)
+            if is_master_process:
 
-                # Write weights:
-                torch.save(model.state_dict(), model_weights_output_path)
+                torch.cuda.synchronize()
 
-    # Calculate final estimated dev loss
+                current_time = time.perf_counter()
+
+                elapsed_time = (
+                    current_time - training_start_time
+                )
+
+                interval_time = (
+                    current_time - last_log_time
+                )
+
+                tokens_per_second = (
+                    tokens_per_step
+                    * cfg.training.log_interval
+                    / interval_time
+                )
+
+                peak_memory_gb = (
+                    torch.cuda.max_memory_allocated(device)
+                    / 1024**3
+                )
+
+                train_loss = step_loss.item()
+
+                progress_bar.set_postfix(
+                    loss=f"{train_loss:.4f}",
+                    lr=f"{lr:.2e}",
+                    tokens_s=f"{tokens_per_second:.0f}",
+                    hours=f"{elapsed_time / 3600:.2f}",
+                    memory=f"{peak_memory_gb:.2f}GB",
+                )
+
+                metrics["train_loss"] = train_loss
+                metrics["lr"] = lr
+
+                metrics["tokens_per_second"] = (
+                    tokens_per_second
+                )
+
+                metrics["elapsed_hours"] = (
+                    elapsed_time / 3600
+                )
+
+                metrics["peak_memory_gb"] = (
+                    peak_memory_gb
+                )
+
+                metrics["trained_tokens"] = (
+                    step * tokens_per_step
+                )
+
+                last_log_time = current_time
+
+        # ----------------------------------------------------
+        # Validation
+        # ----------------------------------------------------
+
+        if (
+            step % cfg.training.eval_interval == 0
+            or step == cfg.training.train_steps
+        ):
+
+            dist.barrier()
+
+            if is_master_process:
+
+                validation_start_time = time.perf_counter()
+
+                dev_loss = estimate_dev_loss(
+                    model=raw_model,
+                    dev_dataset=dev_data,
+                    cfg=cfg,
+                    device=device,
+                )
+
+                validation_time = (
+                    time.perf_counter()
+                    - validation_start_time
+                )
+
+                validation_losses.append(dev_loss)
+
+                metrics["eval_loss"] = dev_loss
+                metrics["eval_time_seconds"] = validation_time
+
+                print(
+                    f"\nStep {step}, "
+                    f"Validation Loss: {dev_loss:.6f}, "
+                    f"Validation Time: {validation_time:.2f}s"
+                )
+
+                # Calculate mean of the latest 8 validations.
+                if len(validation_losses) >= 8:
+
+                    mean_last_8 = (
+                        sum(validation_losses[-8:]) / 8
+                    )
+
+                    metrics["last_8_eval_loss"] = mean_last_8
+
+                    print(
+                        f"Last 8 mean validation loss: "
+                        f"{mean_last_8:.6f}"
+                    )
+
+                # Save validation results locally.
+                with open(
+                    cfg.paths.model_output
+                    / "validation_results.json",
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+
+                    json.dump(
+                        {
+                            "step": step,
+                            "validation_losses": validation_losses,
+                            "last_8_mean": (
+                                sum(validation_losses[-8:]) / 8
+                                if len(validation_losses) >= 8
+                                else None
+                            ),
+                        },
+                        f,
+                        indent=4,
+                    )
+
+                # Save the latest checkpoint.
+                if cfg.training.save_checkpoints:
+
+                    save_checkpoint(
+                        model=raw_model,
+                        optimizer=optimizer,
+                        cfg=cfg,
+                        step=step,
+                        dev_loss=dev_loss,
+                    )
+
+            dist.barrier()
+
+        # ----------------------------------------------------
+        # Record metrics
+        # ----------------------------------------------------
+
+        if is_master_process and metrics:
+
+            tracker.log(
+                metrics,
+                step=step,
+            )
+
+    # ========================================================
+    # Save final model
+    # ========================================================
+
     if is_master_process:
-        dev_loss = estimate_dev_loss(
-            model=model,
-            dev_dataset=dev_data,
-            batch_size=cfg.training.eval_batch_size,
-            eval_iters=cfg.training.eval_iterations,
-            device=cfg.training.device,
-            context_length=cfg.model.context_length,
+
+        torch.save(
+            raw_model.state_dict(),
+            cfg.paths.model_output / "model.pt",
         )
-        logger.info(f"Final estimated validation loss: {dev_loss}")
-        if cfg.training.wandb_project:
-            wandb.log({"eval_loss": dev_loss}, step=cfg.training.train_steps)
 
-        # Save the model weights
-        model_weights_output_path = cfg.paths.model_output / "model.pt"
-        logger.info(f"Saving model weights to {model_weights_output_path}")
-        torch.save(model.state_dict(), model_weights_output_path)
-
-    if is_ddp:
-        destroy_process_group()
-
-
-@torch.no_grad()
-def estimate_dev_loss(
-    model: BasicsTransformerLM,
-    dev_dataset: npt.NDArray,
-    batch_size: int,
-    eval_iters: int,
-    device: str,
-    context_length: int,
-):
-    model.eval()
-    losses = torch.zeros(eval_iters, device=device)
-    for k in tqdm(range(eval_iters)):
-        batch_x, batch_y = get_batch(
-            dev_dataset,
-            batch_size=batch_size,
-            context_length=context_length,
-            device=device,
+        total_time = (
+            time.perf_counter() - training_start_time
         )
-        logits = model(batch_x)
-        loss = F.cross_entropy(logits.view(-1, logits.size(-1)), batch_y.view(-1))
-        losses[k] = loss.item()
 
-    model.train()
-    return losses.mean()
+        print("=" * 60)
+        print("Training completed.")
+        print(f"Total training time: {total_time / 3600:.2f} h")
 
+        print(
+            f"Average throughput: "
+            f"{total_training_tokens / total_time:.2f} tokens/s"
+        )
 
-def copy_data_to_local_disk(*paths: Path) -> list[Path]:
-    """Copy data files from the network volume to Modal's ephemeral disk."""
-    print("Copying data to local disk")
-    LOCAL_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    total_bytes = sum(path.stat().st_size for path in paths)
-    ephemeral_bytes = EPHEMERAL_DISK_MB * 1_000_000
-    if total_bytes > ephemeral_bytes:
-        raise ValueError(f"Data files require {total_bytes / 1_000_000:.0f} MB, which exceeds {EPHEMERAL_DISK_MB=}")
+        if len(validation_losses) >= 8:
 
-    local_paths: list[Path] = []
-    for source in paths:
-        destination = LOCAL_DATA_DIR / source.name
-        local_paths.append(destination)
-        if destination.exists() and destination.stat().st_size == source.stat().st_size:
-            logger.info(f"Local data copy already exists: {destination}")
-            continue
+            final_score = sum(validation_losses[-8:]) / 8
 
-        copy_started_at = time.perf_counter()
-        tmp_destination = destination.with_suffix(f"{destination.suffix}.tmp")
-        logger.info(f"Copying {source} to {destination}")
-        shutil.copy2(source, tmp_destination)
-        tmp_destination.rename(destination)
-        logger.info(f"Copied {source} in {time.perf_counter() - copy_started_at:.1f}s")
-    print("Finished copying data to local disk")
+            print(f"Final evaluation score: {final_score:.6f}")
 
-    return local_paths
+        print(f"Model saved to: {cfg.paths.model_output}")
+        print("=" * 60)
+
+        tracker.finish()
+
+    dist.barrier()
 
 
-def run_modal_worker() -> None:
+# ============================================================
+# 5. Local training entrypoint
+# ============================================================
+
+def main():
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("--train-bin", required=True)
-    parser.add_argument("--valid-bin", default=DEFAULT_MODAL_VALID_BIN)
+
+    parser.add_argument(
+        "--train-bin",
+        type=Path,
+        required=True,
+    )
+
+    parser.add_argument(
+        "--valid-bin",
+        type=Path,
+        required=True,
+    )
+
+    parser.add_argument(
+        "--model-output",
+        type=Path,
+        default=Path("./outputs"),
+    )
+
+    parser.add_argument(
+        "--experiment-name",
+        type=str,
+        default="group_01",
+    )
+
+    parser.add_argument(
+        "--logger-backend",
+        type=str,
+        choices=["wandb", "swanlab"],
+        default="swanlab",
+    )
+
     args = parser.parse_args()
 
-    train_from_config(
-        Config(
-            paths=PathsConfig(
-                train_bin=Path(args.train_bin),
-                valid_bin=Path(args.valid_bin),
-                model_output=Path(DEFAULT_MODAL_MODEL_OUTPUT),
-            ),
+    cfg = Config(
+        paths=PathsConfig(
+            train_bin=args.train_bin,
+            valid_bin=args.valid_bin,
+            model_output=args.model_output,
         )
     )
 
+    cfg.training.experiment_name = args.experiment_name
+    cfg.training.logger_backend = args.logger_backend
 
-@app.function(
-    image=build_image(),
-    volumes=VOLUME_MOUNTS,
-    secrets=MODAL_SECRETS,
-    gpu=f"B200:{N_GPUS}",
-    timeout=60 * 60 * 12,
-    ephemeral_disk=EPHEMERAL_DISK_MB,
-)
-def run_modal_training(
-    train_bin: str,
-) -> None:
-    local_train_bin, local_valid_bin = copy_data_to_local_disk(Path(train_bin), Path(DEFAULT_MODAL_VALID_BIN))
+    try:
 
-    command = [
-        "torchrun",
-        "--standalone",
-        f"--nproc_per_node={N_GPUS}",
-        "train.py",
-        "--modal-worker",
-        "--train-bin",
-        str(local_train_bin),
-        "--valid-bin",
-        str(local_valid_bin),
-    ]
+        train_from_config(cfg)
 
-    subprocess.run(command, cwd="/root", check=True)
+    finally:
 
-
-@app.local_entrypoint()
-def modal_main(
-    train_bin: str,
-) -> None:
-    run_modal_training.remote(
-        train_bin=train_bin,
-    )
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
-    if "--modal-worker" in sys.argv:
-        sys.argv.remove("--modal-worker")
-        run_modal_worker()
-    else:
-        run_modal_worker()
+    main()
